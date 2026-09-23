@@ -70,9 +70,51 @@ runCleanup(ctx) // 拿到锁才执行
 - 没有 TTL：连接活着锁就在；进程假死（既不放锁也不断开）时无解，只能杀连接
 - 需要可见状态、任期、过期语义时，一张租约表更合适——River 的选主用的就是表租约（`river_leader`）而非 advisory lock，对比见 [articles/river/1_architecture_overview.md](articles/river/1_architecture_overview.md) 的 5.3 节
 
+### 1.5 与 Redis 分布式锁的对比
+
+**核心差异**：锁的存活判定依据。advisory lock 靠"连接/事务还活着吗"，Redis 锁（`SET key val NX PX`）靠"TTL 到没到"。其余差异都由这一条派生。
+
+| 维度 | advisory lock | Redis 锁 |
+| --- | --- | --- |
+| 释放时机 | 连接断开 / 事务结束，数据库判定 | TTL 到期，或主动 `DEL` |
+| 假释放（活还在干，锁没了） | 不会 | 会：GC 暂停、机器卡顿超过 TTL，第二个持有者进来 |
+| 永久占用（进程假死、连接还在） | 会，无超时，只能 `pg_terminate_backend` | 不会，TTL 兜底 |
+| 机器断电 / 网络分区 | 靠 TCP keepalive 发现，Linux 默认 2 小时 | 与持有者死活无关，TTL 一到就放 |
+| 主从切换 | 单主，锁在共享内存 | 锁可能没同步到新主，出现双持有者 |
+| 连接亲和 | 会话级锁必须独占连接（见 1.3 的坑） | 锁不绑连接，池化环境直接用 |
+| 阻塞等待 | 原生排队等待 | 只有 try，等待靠客户端轮询 |
+| 可见性 | `pg_locks` + `pg_stat_activity` 能查谁持有、谁在等 | 只有 key 和剩余 TTL，等锁者不可见 |
+| fencing token | 无 | `INCR` 可提供单调序号 |
+| key 空间 | 每库独立（`MyDatabaseId` 编进 lock tag），int64 | 自己用前缀隔离 |
+
+**安全边界**：分布式互斥成立的前提是锁的失效与被保护资源的失效同时发生。
+
+- advisory lock + 同库写：两者在同一事务里，回滚、崩溃一起发生，窗口为零（1.3 的 enqueuer 就是靠这个）
+- Redis 锁 + 写 PG：两个独立系统，锁提前消失时 PG 的数据还在，窗口存在，且没法靠"写得更小心"消掉
+
+所以没有 fencing 的 Redis 锁保证的是效率，不是互斥（Kleppmann 的观点）。要真互斥，被保护的资源必须参与判断：唯一索引、`WHERE version = n` 的条件写、`INSERT ... ON CONFLICT DO NOTHING`。
+
+**fencing token（围栏令牌）**：TTL 锁只能到点释放锁，管不住持有者。持有者 GC 暂停 8 秒、锁到期、别人拿到锁，暂停者醒来后照样写——锁服务拦不住它，只能由被保护的资源来拦。办法是锁服务每次授权时附一个单调递增编号，写入时带上，资源记住见过的最大值，比它小的写入一律拒绝。
+
+```
+A 拿到锁 fence=33 → 暂停，锁到期
+B 拿到锁 fence=34 → 写入成功，资源记下 last_fence=34
+A 醒来带 fence=33 写入 → 33 < 34，拒绝
+```
+
+落地是一条带条件的写，形状和乐观锁相同：`UPDATE t SET ... WHERE version < $fence`。两个必要条件：发号方单调且不重号（PG sequence、etcd revision 可以；Redis 的 `INCR` 不行，主从异步复制可能让号回退，这正是 Redis 不适合当发号方的原因）；资源会校验。与乐观锁的区别在编号来源：乐观锁的 `version` 由写入者自增、就在数据里，旧持有者重读一遍就拿到最新版本，从数据里看不出"自己的届次结束了"；fencing 的编号由授权方发放，能表达数据里没有的信息。
+
+**选型**
+
+- 用 advisory lock：动作本身就是一次 PG 写且能放进一个事务（默认选 `pg_advisory_xact_lock`）；低频单例，如 cron 选主、清理任务、迁移；按实体串行化，key = hash(entity_id)
+- 用 Redis 锁：目的是降载/去重且能接受极少数重复，如缓存击穿只放一个请求重建、重复通知合并；临界区在外部系统、时长有界，TTL 兜底正合适；高频短临界区，或 PG 已是瓶颈
+- 都不合适：需要"谁持有、任期多久、何时续租"的可见状态时 → 租约表（见 1.4）
+
+**通用规则**：锁是优化，正确性来自约束和幂等。用 Redis 锁保护"只能执行一次"的扣款或库存，是把效率工具当安全工具。
+
 ## 2. UNLOGGED 表
 
-**WAL 先行**：Postgres 的写路径是先写 WAL（write-ahead log，预写日志）再改数据页。WAL 是两件事的源头——崩溃恢复（重启后重放日志补齐数据）和流复制（standby 靠回放 WAL 保持同步）。
+**WAL 先行**：Postgres 的写路径是先写 WAL（write-ahead log，预写日志）再改数据页。WAL 是两件事的源头——崩溃恢复（重启后重放日志补齐数据）和流复制（standby 靠回放 WAL 保持同步）。机制展开见 15。
 
 **UNLOGGED 表就是跳过 WAL 的表**：
 
@@ -587,6 +629,69 @@ FROM pg_statio_user_tables ORDER BY heap_blks_read DESC LIMIT 20;
 
 命中率低的表 = 工作集超出缓存，或正被大扫描冲刷（3.3）。两点注意：它只统计 `shared_buffers`（不含 OS 页缓存）；命中率是**线索不是目标**——最终看延迟，别为凑 100% 做优化。索引版在 `pg_statio_user_indexes`。
 
+## 15. WAL 与 checkpoint
+
+**定义**：WAL（write-ahead log，预写日志）是"先把要改什么顺序写进日志，再改数据页"的机制。一条规则贯穿始终：写数据页之前，对应的日志必须先落盘。
+
+**心智模型**：银行的流水账与余额表。交易先顺序记流水（追加写，快），余额表慢慢更新；事后余额对不上，拿流水重放就能算回来。
+
+### 15.1 它解决的两个问题
+
+一个事务可能改多个分散的 8KB 数据页（表页 + 多个索引页）。原地直接改会有三个麻烦：
+
+- **原子性**：改到一半崩溃，磁盘上就是"改了一半"，没有任何依据判断该留该撤
+- **torn page**：8KB 的写对存储不是原子的，断电可能只落一半，页本身损坏
+- **性能**：提交要 fsync 这些随机分布的页，延迟由最慢那次随机 I/O 决定
+
+### 15.2 机制
+
+```
+BEGIN → 改数据页（只在内存 buffer pool 里）→ 追加 WAL 记录 → fsync WAL ──> 提交成功，返回客户端
+                                                          ↓ 后台按进度异步刷脏页
+崩溃 ──> 从最近一次 checkpoint 重放 WAL（redo）──> 一致状态
+```
+
+- **提交变快**：fsync 的是一段连续追加的区域，不是随机散布的页；并发事务的提交还会合并成一次 fsync（group commit）
+- **崩溃恢复**：重放 WAL 补齐没刷盘的改动，即 redo
+- **复制**：standby 就是另一份数据目录在重放同一份 WAL，恢复和复制共用一套 redo 代码（见 11）
+
+**redo 幂等**：每个数据页头记着"最后应用到我这页的 WAL 位置"（`pd_lsn`），重放时比它旧的记录直接跳过。恢复做到一半又崩，重来结果一样。
+
+**没有 undo**：崩溃恢复只重放，不撤销。未提交事务的改动即使被重放，也因 MVCC 可见性（事务状态在 `pg_xact`，见 6）对所有人不可见，物理上留给 VACUUM 清。PG 是 redo + 可见性，不是教材常见的 redo + undo。
+
+### 15.3 LSN：WAL 的位置就是 PG 的时钟
+
+WAL 是一段连续字节流，LSN 是它的偏移量，形如 `0/16B3748`。复制延迟、PITR 恢复目标点、备份一致性都用 LSN 表达。
+
+```sql
+SELECT pg_current_wal_lsn();                                 -- 写之前记一下
+-- 执行一批写操作
+SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/16B3748');   -- 这批写产生了多少字节 WAL
+```
+
+### 15.4 checkpoint
+
+**定义**：把某时间点之前的脏页全部刷盘，并记下这个位置。记下之后，更早的 WAL 对崩溃恢复不再有用，可以回收或归档。
+
+频率是个跷跷板：间隔太短 → 频繁全量刷脏页，写放大和 IO 抖动；间隔太长 → 崩溃后要重放的 WAL 太多，恢复时间以小时计。`checkpoint_timeout`（默认 5min）、`max_wal_size` 控制这个平衡。
+
+另外，checkpoint 后首次修改某页要写整页镜像进 WAL（`full_page_writes`），防 torn page——这是 WAL 生成速率周期性脉冲的来源（见 3.1）。
+
+### 15.5 参数
+
+| 参数 | 作用 | 权衡 |
+| --- | --- | --- |
+| `synchronous_commit` | off 时提交不等 WAL fsync | 换吞吐，代价是崩溃丢最近几毫秒事务，不是丢库一致性 |
+| `wal_level` | minimal / replica / logical | 决定记多少；逻辑复制和 CDC 需要 logical |
+| `full_page_writes` | 默认 on | 关掉写更少，崩溃后可能坏页 |
+| `checkpoint_timeout` / `max_wal_size` | checkpoint 频率 | 写放大 ↔ 恢复时间 |
+
+### 15.6 与其它主题的接口
+
+- 2 UNLOGGED 表：跳过 WAL 就是省掉上面的记录与 fsync，代价是崩溃后被 TRUNCATE、副本上永远是空表
+- 3.1 写放大：一次逻辑写 = 表页 + N 个索引页 + 对应的 WAL 记录
+- 11 主从：复制的载体就是 WAL，异步复制可能丢主库最后一段还没发出去的 WAL
+
 ## TODO
 
-- [ ] 后续主题按编号追加（候选：锁机制全景与死锁排查、WAL 与 checkpoint、备份与 PITR）
+- [ ] 后续主题按编号追加（候选：锁机制全景与死锁排查、备份与 PITR）
