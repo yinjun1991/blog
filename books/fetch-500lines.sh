@@ -19,9 +19,31 @@ pages=$(grep -oE "href=['\"]500L/[^'\"#]+\.html" "$home" | sed -E "s/href=['\"]/
 
 for page in $pages; do
   name=$(basename "$page")
-  monolith -o "500lines/$name" "$BASE/$page"
+  monolith -o "500lines/$name.tmp" "$BASE/$page"
+  mv "500lines/$name.tmp" "500lines/$name"
   printf 'ok     %-52s %s\n' "$name" "$(du -h "500lines/$name" | cut -f1)"
 done
+
+# 章节间引用在官网是绝对地址（http://aosabook.org/en/500L/x.html），改成同目录相对链接，
+# 离线打开时点击才能在本地的文件之间跳转
+python3 - <<'PY'
+import pathlib, re
+
+d = pathlib.Path("500lines")
+names = {p.name for p in d.glob("*.html")}
+pattern = re.compile(r'href="https?://aosabook\.org/en/500L/([^"#?]+\.html)')
+
+count = 0
+for page in d.glob("*.html"):
+    html = page.read_text(encoding="utf-8")
+    rewritten, hits = pattern.subn(
+        lambda m: f'href="{m.group(1)}"' if m.group(1) in names else m.group(0), html
+    )
+    if hits:
+        page.write_text(rewritten, encoding="utf-8")
+        count += hits
+print(f"章节间链接改写 {count} 处为本地相对链接")
+PY
 
 echo
 echo "共 $(ls 500lines | wc -l | tr -d ' ') 个文件，位于 $(pwd)/500lines"

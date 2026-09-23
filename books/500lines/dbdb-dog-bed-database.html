@@ -1,4 +1,4 @@
-<!-- Saved from https://aosabook.org/en/500L/dbdb-dog-bed-database.html at 2026-09-23T08:29:51Z using monolith v2.10.1 -->
+<!-- Saved from https://aosabook.org/en/500L/dbdb-dog-bed-database.html at 2026-09-23T08:35:46Z using monolith v2.10.1 -->
 <!DOCTYPE html><html lang="en"><head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -144,7 +144,7 @@
 
 <p>Updates in DBDB are atomic and durable, two attributes which are described later in the chapter. DBDB provides no consistency guarantees as there are no constraints on the data stored. Isolation is likewise not implemented.</p>
 
-<p>Application code can, of course, impose its own consistency guarantees, but proper isolation requires a transaction manager. We won't attempt that here; however, you can learn more about transaction management in the <a href="http://aosabook.org/en/500L/an-archaeology-inspired-database.html">CircleDB chapter</a>.</p>
+<p>Application code can, of course, impose its own consistency guarantees, but proper isolation requires a transaction manager. We won't attempt that here; however, you can learn more about transaction management in the <a href="an-archaeology-inspired-database.html"">CircleDB chapter</a>.</p>
 
 <p>We also have other system-maintenance problems to think about. Stale data is not reclaimed in this implementation, so repeated updates (even to the same key) will eventually consume all disk space. (You will shortly discover why this is the case.) <a href="http://www.postgresql.org/">PostgreSQL</a> calls this reclamation "vacuuming" (which makes old row space available for re-use), and <a href="http://couchdb.apache.org/">CouchDB</a> calls it "compaction" (by rewriting the "live" parts of the data into a new file, and atomically moving it over the old one).</p>
 
