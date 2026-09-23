@@ -1353,7 +1353,7 @@ sink/LateReadingSink.java
 - [Apache Flink：Window 聚合](https://nightlies.apache.org/flink/flink-docs-stable/docs/learn-flink/streaming_analytics/)
 - [Redis：Distributed Locks 与 fencing token 提醒](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/)
 - [OpenTelemetry：Traces、Metrics、Logs](https://opentelemetry.io/docs/concepts/signals/)
-- [AOSA：开源应用作者自述架构（nginx、Git、ZeroMQ、HDFS、Berkeley DB、Riak）](https://aosabook.org/en/)
+- [AOSA：开源应用作者自述架构（nginx、Git、ZeroMQ、HDFS、Berkeley DB、Riak）](https://aosabook.org/en/)，离线副本见 [`books/`](./books)
 
 ## 15. 最后形成的判断习惯
 

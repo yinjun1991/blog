@@ -9,8 +9,9 @@ AOSA 系列（*The Architecture of Open Source Applications*）的离线副本�
 | `aosa-v1.pdf` | 卷一《Elegance, Evolution, and a Few Fearless Hacks》（2011） | nginx、Git、ZeroMQ、HDFS、Berkeley DB、Riak、NoSQL 生态 | [archive.org/details/aosa_v1](https://archive.org/details/aosa_v1) |
 | `aosa-v2.pdf` | 卷二《Structure, Scale, and a Few More Fearless Hacks》（2012） | Scalable Web Architecture、SQLAlchemy、Twisted、MediaWiki | [archive.org/details/aosa_v2](https://archive.org/details/aosa_v2) |
 | `posa.pdf` | POSA《The Performance of Open Source Applications》（2013） | Chrome 网络栈、Infinispan、Warp、Zotonic | [archive.org/details/perfosa](https://archive.org/details/perfosa) |
+| `500lines/`（23 个 .html） | 500 Lines or Less（2016） | Raft 共识、DBDB 存储引擎、asyncio 爬虫、简单 Web 服务器 | [aosabook.org/en/500L/](https://aosabook.org/en/500L/) |
 
-PDF 是印刷版式排版，页内文字可搜索、可复制。四卷里的 500 Lines or Less 目前没有离线副本，需要时运行 `./fetch-500lines.sh`。
+PDF 是印刷版式排版，页内文字可搜索、可复制。500 Lines 的页面由 monolith 固化成单文件 HTML，CSS、字体、图片全部内联，双击即可离线打开。
 
 ## 为什么是 Internet Archive
 
@@ -22,10 +23,10 @@ PDF 是印刷版式排版，页内文字可搜索、可复制。四卷里的 500
 
 ```bash
 ./fetch-aosa.sh          # PDF：已存在且大小正确的文件跳过；.tmp + 校验后改名，中断不留半成品
-./fetch-500lines.sh      # 单文件 HTML：抓目录页解析章节，逐页固化（需 brew install monolith）
+./fetch-500lines.sh      # 单文件 HTML：从官网首页目录表解析章节，逐页固化（需 brew install monolith）
 ```
 
-脚本内置各文件期望字节数，书更新后无需改脚本（500 Lines 的章节列表从目录页实时解析）。
+脚本内置各文件期望字节数，书更新后无需改脚本（500 Lines 的章节列表从官网实时解析）。
 
 ## 阅读建议
 
