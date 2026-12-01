@@ -1,0 +1,21 @@
+[submodule "codes/Comma"]
+	path = codes/Comma
+	url = git@github.com:AFK-surf/Comma.git
+[submodule "codes/asynq"]
+	path = codes/asynq
+	url = https://github.com/hibiken/asynq.git
+[submodule "codes/ergo"]
+	path = codes/ergo
+	url = git@github.com:ergo-services/ergo.git
+[submodule "codes/openclaw"]
+	path = codes/openclaw
+	url = git@github.com:openclaw/openclaw.git
+[submodule "codes/openhuman"]
+	path = codes/openhuman
+	url = git@github.com:tinyhumansai/openhuman.git
+[submodule "codes/river"]
+	path = codes/river
+	url = https://github.com/riverqueue/river.git
+[submodule "codes/rocketmq"]
+	path = codes/rocketmq
+	url = https://github.com/apache/rocketmq.git
