@@ -57,6 +57,7 @@
 
 任务量或成本波动很大？→ 多队列 Worker Pool + 有界 in-flight + 资源准入
 同一业务 key 必须有序？→ Partition / Key Affinity；不要要求全局串行
+独立实体持续接收并发事件，需要维护状态？→ 评估 Actor；判断标准见 6.6
 事件可能乱序或迟到？→ Event Time + Watermark + Window + Late-event Side Output
 消费消息后要写数据库？→ Manual Ack + Inbox 本地事务
 任务可能占用大量内存？→ Metadata 预检 + Weighted Semaphore + Streaming / Chunking
@@ -582,6 +583,44 @@ resident_memory ≈ active_tasks × per_task_working_set
 
 Go 1.25 在 Linux 容器内默认让 `GOMAXPROCS` 感知 cgroup CPU limit，但 CPU request 不是 limit；显式覆盖后要自行保证正确。`GOMEMLIMIT` 是 GC 的软限制，不是防 OOM 的硬墙，应为非 Go 内存和瞬时峰值保留余量。Kubernetes CPU limit 通常表现为 throttling，memory limit 超出后可能由内核 OOM kill；应用内预算和基础设施 limit 两层都需要。
 
+### 6.6 Actor：一份状态只由一个执行者修改
+
+5.5 的锁让多个执行者轮流修改同一份状态；Actor 换了思路：状态由一个 Actor 管理，其他执行者通过消息请求它操作。常见实现中，Actor 从 mailbox 逐条取消息，每处理一条可以修改自己的状态、给其他 Actor 发消息或创建新 Actor。只要状态不被外部直接访问，且消息处理不交错，Actor 内部通常不需要为这份状态加锁；可重入或允许请求交错的实现需要另行分析。
+
+**判断标准：状态复杂不等于需要 Actor。** 先问以下四个问题：
+
+1. **状态能否按实体 ID 拆分？** 例如一个房间、设备或会话各有一份状态。如果大部分操作需要同时修改多个实体，跨 Actor 协调可能更复杂。
+2. **实体是否需要持续活跃？** 如果每次请求只需读写数据库，结束后不需要保留内存状态，通常先用无状态服务 + 数据库。持续接收事件、维护内存状态、管理连接或定时器时，Actor 更有价值；空闲 Actor 是否常驻取决于实现。
+3. **同一实体是否收到需要协调的并发操作？** 例如语音会话同时收到用户打断、识别结果、LLM 输出和超时，需要根据当前状态决定如何处理。若一条数据库条件更新或一把锁就能解决冲突，优先使用更简单的方案。
+4. **不同实体能否大部分时间独立处理？** 能按实体并发处理，才能同时简化实体内协调并利用并发；单个热门实体仍可能受串行处理能力限制。
+
+四项都满足时值得评估 Actor，并比较锁、按 key 串行执行器或普通事件循环的成本；它们是判断信号，不是必须全部满足的硬条件。Actor 和 6.1 的 Keyed Serial Executor 都可以按 key 串行处理；Actor 还把状态与消息处理组织在有身份和生命周期的实体中，执行器则不一定持有状态。
+
+| 问题 | 先考虑什么 | 原因 |
+| --- | --- | --- |
+| 订单状态转换复杂，请求之间状态保存在数据库 | 数据库事务、条件更新或乐观锁 | 状态复杂，但不一定需要常驻内存；数据库可协调持久化更新 |
+| 游戏房间持续接收多个玩家操作，每个房间维护独立状态 | Actor 或按房间划分的事件循环 | 房间内需要协调，房间之间可并发；已有事件循环足够简单时不必引入框架 |
+| 注册后异步发送欢迎邮件 | 消息队列 + Worker | 核心是分发任务和重试，没有需要持续维护的实体状态 |
+| 进程内简单计数或缓存 | mutex / atomic | 共享状态简单，加锁或原子操作的成本更低 |
+| 转账需要同时修改两个账户 | 数据库事务；跨服务时考虑 Saga | Actor 不提供跨 Actor 原子事务，Saga 通过补偿协调，也不等同于原子事务 |
+
+Actor、数据库事务和消息队列可以组合：例如房间 Actor 管理实时状态，结算写入数据库，再由队列驱动异步奖励发放。Actor 不自动保证消息可靠投递、持久化或跨实体一致性。
+
+设计要点：
+
+- **Actor 只做决策，不做重活**：mailbox 串行，一条慢消息会挡住后面所有消息。I/O 和 CPU 密集计算放到 Actor 外执行，结果作为新消息投回。高频数据流（音频帧、大 payload）不经过 mailbox，Actor 只发布只读快照或许可凭证，数据路径自行检查。
+- **mailbox 要有容量策略**：生产快于消费时，无界 mailbox 就是 6.4 说的无界队列。要么设上限并反压或丢弃，要么证明生产速率有上限并监控 mailbox 长度。
+- **用代数过滤过时消息**：异步结果回到 mailbox 时，状态可能已经变了，例如用户已经取消。消息携带发出时的 generation，Actor 只接受与当前 generation 一致的消息，原理同 5.5 的 Fencing Token。
+- **Actor 之间的请求-响应要带超时**：两个 Actor 互相同步等待会死锁。
+- **状态在内存里**：进程崩溃即丢失。需要恢复时，持久化事件或快照（Akka Persistence 就是 7.6 Event Sourcing 的 Actor 形态），或把长流程交给 4.5 Durable Workflow。
+- **监督与失败隔离**：Erlang / Akka 中父 Actor 监督子 Actor，子 Actor 崩溃后按策略重启或停止，不影响其他 Actor。重启后状态回到初始值，外部协议要能接受。
+
+Actor 常与 4.6 的状态机组合：Actor 决定“谁、按什么顺序修改”，状态机决定“允许怎样修改”。常见写法是把消息处理写成 reducer：`(state, message) → (new_state, effects)`，effects 交给 Actor 外的执行器做 I/O。reducer 不碰 I/O，可以不起线程直接单测。
+
+分布式场景下，Akka Cluster Sharding 和 Microsoft Orleans（virtual actor）把同一 key 的 Actor 路由到集群中唯一一个节点，跨进程保持单 owner。这依赖成员管理和租约，节点失联时可能短暂出现两个 owner，副作用仍需幂等。
+
+Java 使用 Apache Pekko（Akka 的开源分支；Akka 自 2.7 起改为 BSL 商业许可）。Go 通常不用框架：一个 goroutine 独占状态，用 channel 作为 mailbox，`select` 同时监听 mailbox 和 `ctx.Done()`，即 Effective Go 所说的 “share memory by communicating”。
+
 ## 7. 六种数据访问与扩展模型
 
 ### 7.1 Cache-Aside + Singleflight：缓存读取与防击穿
@@ -804,6 +843,7 @@ AccountOpened → MoneyDeposited → MoneyWithdrawn → current balance
 | 多 Worker 抢数据库任务 | `FOR UPDATE SKIP LOCKED` + lease | `SELECT` 后再无条件 `UPDATE` |
 | 多租户任务共享 Worker | 分队列配额 + Weighted Fairness | 只用一个全局 Priority Queue |
 | 同一业务 key 必须有序 | partition / key affinity + 单 key 串行 | 把整个系统降成单 Worker |
+| 会话 / 连接状态被多个并发事件修改 | Actor + reducer + generation 过滤 | 给共享对象到处加锁 |
 | 消费速度跟不上生产速度 | 有界 in-flight + backpressure | 增大无界内存队列 |
 | 海量任务成本差异很大 | Weighted Semaphore + 大任务队列 | 只按任务数量限制并发 |
 | 乱序事件按发生时间统计 | event-time window + watermark | 按服务器收到时间直接聚合 |
@@ -1221,6 +1261,7 @@ sink/LateReadingSink.java
 | 持久化调度 | Quartz | 通常选基础设施调度或持久 Job Queue | 需要 trigger、misfire、集群 |
 | 后台任务 | JobRunr | River / Asynq | 已有 PostgreSQL 选 River；已有 Redis 才优先 Asynq |
 | 进程内执行池 | bounded `ThreadPoolExecutor`；阻塞 I/O 可用 virtual thread + `Semaphore` | bounded channel + goroutine + `x/sync/semaphore` | 并发和排队都必须有上限 |
+| 进程内 Actor | Apache Pekko | goroutine 独占状态 + channel mailbox | 先确定 mailbox 容量和状态恢复方式 |
 | 批处理 | Spring Batch | 无统一事实标准 | 大规模可重启批处理优先成熟框架 |
 | 长工作流 | Temporal Java SDK | Temporal Go SDK | 持续时间长、需等待/信号/补偿 |
 | 调用韧性 | Resilience4j | `context` + 有界并发 + 按需库 | 先理解策略再套装饰器 |
@@ -1310,6 +1351,9 @@ sink/LateReadingSink.java
 
 - [Go `context`](https://pkg.go.dev/context)
 - [Go：Pipelines 与取消传播](https://go.dev/blog/pipelines)
+- [Go：Share Memory By Communicating](https://go.dev/doc/effective_go#sharing)
+- [Apache Pekko：Actor 模型与 mailbox](https://pekko.apache.org/docs/pekko/current/typed/actors.html)
+- [Microsoft Orleans：Virtual Actor](https://learn.microsoft.com/en-us/dotnet/orleans/overview)
 - [Java：`ThreadPoolExecutor` 的排队与拒绝策略](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html)
 - [Java：Virtual Threads 的适用边界与并发限制](https://docs.oracle.com/en/java/javase/26/core/virtual-threads.html)
 - [Go：容器感知的 `GOMAXPROCS`](https://go.dev/blog/container-aware-gomaxprocs)
