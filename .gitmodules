@@ -19,3 +19,15 @@
 [submodule "codes/rocketmq"]
 	path = codes/rocketmq
 	url = https://github.com/apache/rocketmq.git
+[submodule "codes/temporal"]
+	path = codes/temporal
+	url = org-56493103@github.com:temporalio/temporal.git
+[submodule "codes/ringpop-go"]
+	path = codes/ringpop-go
+	url = https://github.com/temporalio/ringpop-go
+[submodule "codes/memberlist"]
+	path = codes/memberlist
+	url = git@github.com:hashicorp/memberlist.git
+[submodule "codes/consistent"]
+	path = codes/consistent
+	url = https://github.com/buraksezer/consistent
